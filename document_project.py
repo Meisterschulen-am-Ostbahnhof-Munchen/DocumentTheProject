@@ -492,6 +492,16 @@ VT_MASK_LABELS = {"CDataMask": "Datenmaske", "CAlarmMask": "Alarmmaske", "CSoftK
 VT_IMAGE_PREFIX = {"CDataMask": "screen_", "CAlarmMask": "am_", "CSoftKeyMask": "skm_"}
 
 
+def _vt_render_takes_meta(exe: Path) -> bool:
+    """Does this vt-render want --meta? Its usage text (printed when called without arguments)
+    names --meta only in the older version from PR 224."""
+    try:
+        proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "--meta" in (proc.stdout + proc.stderr)
+
+
 VtRect = Tuple[float, float, float, float]   # x, y, w, h in VT pixels, y downwards
 
 
@@ -564,6 +574,7 @@ class VtPool:
 
         roots = {jid: self._components(jid) for jid, c in self.cls.items() if c in VT_MASK_LABELS}
         key_counts = [len(r) for jid, r in roots.items() if self.cls[jid] == "CSoftKeyMask"]
+        self.overrides = [o for o, v in (("--vt-softkeys", softkeys), ("--vt-mask-size", mask_size)) if v]
         softkeys = softkeys or (max(key_counts) if key_counts else None)
         mask_size = mask_size or self._define("ISO_MASK_SIZE")
         if vt_render is not None:
@@ -708,9 +719,18 @@ class VtPool:
                 "  softkey_height: TODO",
                 "known_issues:", ""]), encoding="utf-8")
             out = Path(tmp) / "out"
+            # vt-render from upstream main (#296) and its releases takes only --pool/--out and
+            # draws with the VT's defaults; the older one from PR 224 also needs --meta.
+            cmd = [str(exe), "--pool", str(self.iop), "--out", str(out)]
+            if _vt_render_takes_meta(exe):
+                cmd[3:3] = ["--meta", str(meta)]
+            elif self.overrides:
+                # only options given on the command line - softkeys/mask_size are always pre-filled from the pool
+                print(f"[WARNUNG] Dieses vt-render kennt kein meta.yaml - {', '.join(self.overrides)} "
+                      "wird ignoriert; Bilder und Tastenpositionen nutzen die VT-Vorgaben "
+                      "(render_settings des Renderers)", file=sys.stderr)
             try:
-                proc = subprocess.run([str(exe), "--pool", str(self.iop), "--meta", str(meta), "--out", str(out)],
-                                      capture_output=True, text=True, timeout=300)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             except OSError as exc:
                 self.render_error = f"vt-render konnte nicht gestartet werden: {exc}"
                 return
