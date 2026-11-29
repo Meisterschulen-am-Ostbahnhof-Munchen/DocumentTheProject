@@ -492,6 +492,16 @@ VT_MASK_LABELS = {"CDataMask": "Datenmaske", "CAlarmMask": "Alarmmaske", "CSoftK
 VT_IMAGE_PREFIX = {"CDataMask": "screen_", "CAlarmMask": "am_", "CSoftKeyMask": "skm_"}
 
 
+def _vt_render_takes_meta(exe: Path) -> bool:
+    """Does this vt-render want --meta? Its usage text (printed when called without arguments)
+    names --meta only in the older version from PR 224."""
+    try:
+        proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "--meta" in (proc.stdout + proc.stderr)
+
+
 VtRect = Tuple[float, float, float, float]   # x, y, w, h in VT pixels, y downwards
 
 
@@ -708,9 +718,16 @@ class VtPool:
                 "  softkey_height: TODO",
                 "known_issues:", ""]), encoding="utf-8")
             out = Path(tmp) / "out"
+            # vt-render from upstream main (#296) and its releases takes only --pool/--out and
+            # draws with the VT's defaults; the older one from PR 224 also needs --meta.
+            cmd = [str(exe), "--pool", str(self.iop), "--out", str(out)]
+            if _vt_render_takes_meta(exe):
+                cmd[3:3] = ["--meta", str(meta)]
+            elif softkeys or mask_size:
+                print("[WARNUNG] Dieses vt-render kennt kein meta.yaml - --vt-softkeys/--vt-mask-size "
+                      "gelten nur für die Tabellen, die Bilder nutzen die VT-Vorgaben", file=sys.stderr)
             try:
-                proc = subprocess.run([str(exe), "--pool", str(self.iop), "--meta", str(meta), "--out", str(out)],
-                                      capture_output=True, text=True, timeout=300)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             except OSError as exc:
                 self.render_error = f"vt-render konnte nicht gestartet werden: {exc}"
                 return
