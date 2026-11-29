@@ -574,6 +574,7 @@ class VtPool:
 
         roots = {jid: self._components(jid) for jid, c in self.cls.items() if c in VT_MASK_LABELS}
         key_counts = [len(r) for jid, r in roots.items() if self.cls[jid] == "CSoftKeyMask"]
+        self.overrides = [o for o, v in (("--vt-softkeys", softkeys), ("--vt-mask-size", mask_size)) if v]
         softkeys = softkeys or (max(key_counts) if key_counts else None)
         mask_size = mask_size or self._define("ISO_MASK_SIZE")
         if vt_render is not None:
@@ -723,9 +724,11 @@ class VtPool:
             cmd = [str(exe), "--pool", str(self.iop), "--out", str(out)]
             if _vt_render_takes_meta(exe):
                 cmd[3:3] = ["--meta", str(meta)]
-            elif softkeys or mask_size:
-                print("[WARNUNG] Dieses vt-render kennt kein meta.yaml - --vt-softkeys/--vt-mask-size "
-                      "gelten nur für die Tabellen, die Bilder nutzen die VT-Vorgaben", file=sys.stderr)
+            elif self.overrides:
+                # only options given on the command line - softkeys/mask_size are always pre-filled from the pool
+                print(f"[WARNUNG] Dieses vt-render kennt kein meta.yaml - {', '.join(self.overrides)} "
+                      "wird ignoriert; Bilder und Tastenpositionen nutzen die VT-Vorgaben "
+                      "(render_settings des Renderers)", file=sys.stderr)
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             except OSError as exc:
