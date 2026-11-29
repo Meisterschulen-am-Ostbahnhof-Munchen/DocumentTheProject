@@ -41,7 +41,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 SVG_TOOL_DIR: Optional[Path] = None
@@ -1129,7 +1129,9 @@ class Usage:
 
 
 class Document:
-    def __init__(self, project: Project, paper: str, title: Optional[str], vt: Optional[VtPool] = None):
+    def __init__(self, project: Project, paper: str, title: Optional[str], vt: Optional[VtPool] = None,
+                 all_types: bool = False):
+        self.all_types = all_types   # False: only what a resource uses (plus the data types it needs)
         self.project = project
         self.paper = paper
         self.vt = vt
@@ -1202,9 +1204,16 @@ class Document:
         if roots == 0:
             print("[WARNUNG] Keine Ressource im System gefunden - dokumentiere alle Projekttypen.",
                   file=sys.stderr)
-        # project types not reached from a resource, then the project's data types
-        unused = [t for t in self.project.types.values()
-                  if t.key not in self.documented and t.kind != "ResourceType"]
+        if self.all_types or roots == 0:
+            # project types not reached from a resource, then the project's data types
+            unused = [t for t in self.project.types.values()
+                      if t.key not in self.documented and t.kind != "ResourceType"]
+        else:
+            # only the project data types the documented types use (also nested in structs)
+            unused = self._used_data_types()
+            self.skipped = sum(1 for t in self.project.types.values()
+                               if t.key not in self.documented and t.kind not in ("ResourceType", "DataType")
+                               and t not in unused)
         for t in sorted(unused, key=lambda t: (t.kind == "DataType", t.full_name.lower())):
             if t.key not in self.documented:
                 self._plan_type(t, path=t.name, level=0, unused=True)
@@ -1217,6 +1226,23 @@ class Document:
         cover = self._plan_cover()
         toc = self._plan_toc(body)
         self.sheets = [cover] + toc + body
+
+    def _used_data_types(self) -> List["TypeInfo"]:
+        """Project data types named in a VarDeclaration of a documented type, the resources or
+        a data type found this way (struct members), until nothing new turns up."""
+        data_types = [t for t in self.project.types.values() if t.kind == "DataType"]
+        roots = [t.root for t in self.documented.values()] + [s for _, s in self.project.systems]
+        found: Dict[str, "TypeInfo"] = {}
+        while roots:
+            names = {v.get("Type", "") for r in roots for v in r.iter("VarDeclaration")}
+            names |= {n.rsplit("::", 1)[-1] for n in names}
+            new = [t for t in data_types
+                   if t.key not in found and t.key not in self.documented
+                   and (t.full_name in names or t.name in names)]
+            for t in new:
+                found[t.key] = t
+            roots = [t.root for t in new]
+        return list(found.values())
 
     # ----- cover / toc -----
 
@@ -1957,19 +1983,32 @@ class Document:
             self._out.extend(flow.sheets)
 
         self._type_constant_usages()
+        self.skipped_constants = 0
         for path, gcf in self.project.global_constants:
             name = gcf.get("Name", path.stem)
+            used = self.project.identifiers()
+            decls = list(gcf.iter("VarDeclaration"))
+            if not self.all_types:
+                # only constants the documented networks use; files without any are left out
+                shown = [v for v in decls if self.const_usages.get(v.get("Name"))]
+                self.skipped_constants += len(decls) - len(shown)
+                if not shown:
+                    continue
+            else:
+                shown = decls
             flow = Flow(self, make_maker(f"app:gcf:{name}", f"Globale Konstanten {name}"))
             flow.heading(f"Globale Konstanten {name}")
             flow.para(self.project.rel(path), color=GREY)
-            used = self.project.identifiers()
-            decls = list(gcf.iter("VarDeclaration"))
-            flow.para(f"Fett: im Projekt verwendet ({sum(v.get('Name') in used for v in decls)} von {len(decls)}).",
-                      color=GREY)
+            if self.all_types:
+                flow.para(f"Fett: im Projekt verwendet ({sum(v.get('Name') in used for v in decls)} von "
+                          f"{len(decls)}).", color=GREY)
+            else:
+                flow.para(f"Nur die in dieser Dokumentation verwendeten Konstanten ({len(shown)} von "
+                          f"{len(decls)}); alle mit --alle-typen.", color=GREY)
             flow.space()
             rows = [[Cell(v.get("Name", ""), bold=v.get("Name") in used), Cell(self._var_type(v)),
                      Cell(v.get("InitialValue", "")), Cell(clean(v.get("Comment"))),
-                     self._usage_cell(self.const_usages.get(v.get("Name"), []))] for v in decls]
+                     self._usage_cell(self.const_usages.get(v.get("Name"), []))] for v in shown]
             flow.table([("Name", 5), ("Typ", 1.5), ("Wert", 2), ("Kommentar", 4), ("Verwendet in", 6)], rows)
             self._out.extend(flow.sheets)
 
@@ -2121,6 +2160,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--lib", action="append", default=[], help="Zusätzliche Typbibliothek (mehrfach möglich)")
     parser.add_argument("--paper", choices=sorted(PAPER), default="A4", help="Papierformat (Standard: A4)")
     parser.add_argument("--title", help="Projekttitel auf Deckblatt und Schriftfeld")
+    parser.add_argument("--alle-typen", action="store_true",
+                        help="Auch Projekttypen, die keine Ressource verwendet (Standard: nur die verwendeten)")
     parser.add_argument("--svg-tool", default=os.environ.get("IEC61499_SVG_TOOL"),
                         help="Pfad zu IEC61499_FunctionBlock_SVG (oder Umgebungsvariable IEC61499_SVG_TOOL)")
     vt = parser.add_argument_group("Bedienoberfläche (ISOBUS-VT)")
@@ -2146,7 +2187,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"Projekt: {project.dir}")
     print(f"  {len(project.types)} Projekttypen, {len(project.systems)} System(e), "
           f"{len(project.lib_dirs)} Bibliotheken")
-    doc = Document(project, args.paper, args.title)
+    doc = Document(project, args.paper, args.title, all_types=args.alle_typen)
     if args.vt_pool:
         try:
             doc.vt = VtPool(Path(args.vt_pool), Path(args.pool_scripts),
@@ -2157,6 +2198,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (ImportError, OSError, ValueError, ET.ParseError) as exc:
             print(f"[WARNUNG] Objektpool wird nicht dokumentiert: {exc}", file=sys.stderr)
     doc.plan()
+    if getattr(doc, "skipped", 0) or getattr(doc, "skipped_constants", 0):
+        print(f"  ausgelassen, da in keiner Ressource verwendet: {getattr(doc, 'skipped', 0)} Projekttypen, "
+              f"{getattr(doc, 'skipped_constants', 0)} globale Konstanten (alles mit --alle-typen)")
     for type_name in sorted(doc.missing):
         print(f"[WARNUNG] Typ {type_name or '(leer)'}: {project.problems.get(type_name, 'nicht gefunden')}",
               file=sys.stderr)
